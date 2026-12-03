@@ -100,7 +100,7 @@ Channel       _sensorChannel ("dht22", "sensor", SENSOR_PIN, INPUT, LOW);
 
 /* Pulsed irrigation
    While a channel is open (logical state LOW) its valve is driven in pulses: PULSE_ON open, PULSE_OFF closed, starting
-   with an open pulse. This keeps the line pressure from peaking (water spraying out of the beds). The logical channel
+   with an open pulse that lasts PULSE_FIRST_PERCENT of PULSE_ON. This keeps the line pressure from peaking (water spraying out of the beds). The logical channel
    state, its feedback and its timer are untouched: the library still closes the channel when the timer is up, so the
    whole pulse sequence always fits inside the channel timer. A zero on/off time means continuous irrigation. */
 #ifndef PULSE_DEFAULT_ON_MILLIS
@@ -108,6 +108,9 @@ Channel       _sensorChannel ("dht22", "sensor", SENSOR_PIN, INPUT, LOW);
 #endif
 #ifndef PULSE_DEFAULT_OFF_MILLIS
 #define PULSE_DEFAULT_OFF_MILLIS 1000
+#endif
+#ifndef PULSE_FIRST_PERCENT
+#define PULSE_FIRST_PERCENT 150 // the opening pulse is 50% longer than the rest
 #endif
 const char*   PULSE_CONF_FILE         = "PULSE.conf";
 const char*   PULSE_TOPIC_ON          = "on";  // command/pulse/on and feedback/pulse/on (seconds)
@@ -223,7 +226,11 @@ void updatePulses() {
     if (_pulseStart[i] == 0) {
       _pulseStart[i] = now == 0 ? 1 : now;
     }
-    bool closePhase = pulsing && (now - _pulseStart[i]) % (_pulseOnMillis + _pulseOffMillis) >= _pulseOnMillis;
+    // The opening pulse lasts PULSE_FIRST_PERCENT of a regular one (the line starts empty), then: off, on, off, on...
+    unsigned long elapsed = now - _pulseStart[i];
+    unsigned long firstPulse = _pulseOnMillis * PULSE_FIRST_PERCENT / 100;
+    bool closePhase = pulsing && elapsed >= firstPulse
+                      && (elapsed - firstPulse) % (_pulseOnMillis + _pulseOffMillis) < _pulseOffMillis;
     if (closePhase != _pulseValveClosed[i]) {
       _pulseValveClosed[i] = closePhase;
       digitalWrite(channel->pin, closePhase ? HIGH : LOW);
