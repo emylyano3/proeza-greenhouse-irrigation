@@ -34,6 +34,12 @@ void publishModuleState();
 void publishChannelTimer(Channel *channel);
 void publishChannelTimers();
 void handleChannelTimerCommand(const std::string& receivedTopic);
+void loadPulseConf();
+bool savePulseConf();
+void publishPulseConf();
+void updatePulseCommand(const char* topic, unsigned char* payload, unsigned int length);
+void updatePulses();
+void waitUpdatingPulses(unsigned long millisToWait);
 
 void initSensor();
 void publishSensorData();
@@ -90,7 +96,33 @@ Channel       _channelA ("A", "channel_A", CHANNEL_A_PIN, OUTPUT, HIGH, CHANNEL_
 Channel       _channelB ("B", "channel_B", CHANNEL_B_PIN, OUTPUT, HIGH, CHANNEL_DEFAULT_TIMER_SECONDS * 1000);
 Channel       _channelC ("C", "channel_C", CHANNEL_C_PIN, OUTPUT, HIGH, CHANNEL_DEFAULT_TIMER_SECONDS * 1000);
 Channel       _channelD ("D", "channel_D", CHANNEL_D_PIN, OUTPUT, HIGH, CHANNEL_DEFAULT_TIMER_SECONDS * 1000);
-Channel       _sensorChannel ("dht22", "sensor", SENSOR_PIN, INPUT, LOW); 
+Channel       _sensorChannel ("dht22", "sensor", SENSOR_PIN, INPUT, LOW);
+
+/* Pulsed irrigation
+   While a channel is open (logical state LOW) its valve is driven in pulses: PULSE_ON open, PULSE_OFF closed, starting
+   with an open pulse that lasts PULSE_FIRST_PERCENT of PULSE_ON. This keeps the line pressure from peaking (water spraying out of the beds). The logical channel
+   state, its feedback and its timer are untouched: the library still closes the channel when the timer is up, so the
+   whole pulse sequence always fits inside the channel timer. A zero on/off time means continuous irrigation. */
+#ifndef PULSE_DEFAULT_ON_MILLIS
+#define PULSE_DEFAULT_ON_MILLIS 2000
+#endif
+#ifndef PULSE_DEFAULT_OFF_MILLIS
+#define PULSE_DEFAULT_OFF_MILLIS 1000
+#endif
+#ifndef PULSE_FIRST_PERCENT
+#define PULSE_FIRST_PERCENT 150 // the opening pulse is 50% longer than the rest
+#endif
+const char*   PULSE_CONF_FILE         = "PULSE.conf";
+const char*   PULSE_TOPIC_ON          = "on";  // command/pulse/on and feedback/pulse/on (seconds)
+const char*   PULSE_TOPIC_OFF         = "off"; // command/pulse/off and feedback/pulse/off (seconds)
+const unsigned long PULSE_MAX_MILLIS  = 60000;
+const unsigned long PULSE_STEP_MILLIS = 20;    // pulse edges resolution while waiting between loops
+Channel*      PULSED_CHANNELS[]       = {&_channelA, &_channelB, &_channelC}; // D is the auxiliary line, not nozzles
+const size_t  PULSED_CHANNELS_COUNT   = sizeof(PULSED_CHANNELS) / sizeof(PULSED_CHANNELS[0]);
+unsigned long _pulseOnMillis          = PULSE_DEFAULT_ON_MILLIS;
+unsigned long _pulseOffMillis         = PULSE_DEFAULT_OFF_MILLIS;
+unsigned long _pulseStart[PULSED_CHANNELS_COUNT]  = {0}; // when the channel was seen open; 0 = closed
+bool          _pulseValveClosed[PULSED_CHANNELS_COUNT] = {false}; // true while in the closed phase of a pulse
 DHT_Unified   _temperatureSensor(SENSOR_PIN, DHT22);
 
 ESPDomotic _domoticModule;
@@ -140,6 +172,7 @@ void setup() {
   }
   Serial.printf("Current time: %s", ctime(&now));
   initializeScheduling();
+  loadPulseConf();
   initSensor();
 }
 
@@ -167,7 +200,42 @@ void loop() {
   _domoticModule.loop();
   checkIrrigation();
   publishSensorData();
-  delay(LOOP_DELAY);
+  waitUpdatingPulses(LOOP_DELAY);
+}
+
+// Same pause the loop always had, but the pulse edges are evaluated every few millis instead of once per loop
+void waitUpdatingPulses(unsigned long millisToWait) {
+  unsigned long start = millis();
+  do {
+    updatePulses();
+    delay(PULSE_STEP_MILLIS);
+  } while (millis() - start < millisToWait);
+}
+
+void updatePulses() {
+  bool pulsing = _pulseOnMillis > 0 && _pulseOffMillis > 0;
+  for (size_t i = 0; i < PULSED_CHANNELS_COUNT; ++i) {
+    Channel *channel = PULSED_CHANNELS[i];
+    if (channel->state != LOW) {
+      // Closed: the library already wrote the pin when it closed the channel
+      _pulseStart[i] = 0;
+      _pulseValveClosed[i] = false;
+      continue;
+    }
+    unsigned long now = millis();
+    if (_pulseStart[i] == 0) {
+      _pulseStart[i] = now == 0 ? 1 : now;
+    }
+    // The opening pulse lasts PULSE_FIRST_PERCENT of a regular one (the line starts empty), then: off, on, off, on...
+    unsigned long elapsed = now - _pulseStart[i];
+    unsigned long firstPulse = _pulseOnMillis * PULSE_FIRST_PERCENT / 100;
+    bool closePhase = pulsing && elapsed >= firstPulse
+                      && (elapsed - firstPulse) % (_pulseOnMillis + _pulseOffMillis) < _pulseOffMillis;
+    if (closePhase != _pulseValveClosed[i]) {
+      _pulseValveClosed[i] = closePhase;
+      digitalWrite(channel->pin, closePhase ? HIGH : LOW);
+    }
+  }
 }
 
 void publishSensorData() {
@@ -283,6 +351,8 @@ void receiveMqttMessage(char* topic, unsigned char* payload, unsigned int length
   std::string receivedTopic = std::string(topic);
   if (receivedTopic.find(_domoticModule.getStationTopic("command/cron/").c_str()) != std::string::npos) {
     updateCronCommand(topic, payload, length);
+  } else if (receivedTopic.find(_domoticModule.getStationTopic("command/pulse/").c_str()) != std::string::npos) {
+    updatePulseCommand(topic, payload, length);
   } else if (receivedTopic.find(_domoticModule.getStationTopic("command/state").c_str()) != std::string::npos) {
     changeStateCommand(topic, payload, length);
     _domoticModule.getMqttClient()->publish(_domoticModule.getStationTopic("feedback/state").c_str(), _irrigating ? "1" : "0");
@@ -305,6 +375,72 @@ void handleChannelTimerCommand(const std::string& receivedTopic) {
 void publishModuleState() {
   publishChannelTimers();
   publishCronState();
+  publishPulseConf();
+}
+
+// Payload in seconds (decimals allowed, e.g. "1.5"), from 0 to 60. 0 on either value means continuous irrigation.
+void updatePulseCommand(const char* topic, unsigned char* payload, unsigned int length) {
+  const char* field = topic + _domoticModule.getStationTopic("command/pulse/").length();
+  bool isOn = strcmp(field, PULSE_TOPIC_ON) == 0;
+  if (!isOn && strcmp(field, PULSE_TOPIC_OFF) != 0) {
+    debug(F("Invalid pulse topic"), topic);
+    return;
+  }
+  char value[8] = {'\0'};
+  char* end = value;
+  if (length > 0 && length < sizeof(value)) {
+    memcpy(value, payload, length); // payload is not guaranteed to be null terminated
+  }
+  double seconds = strtod(value, &end);
+  if (end != value && *end == '\0' && seconds >= 0 && seconds * 1000 <= PULSE_MAX_MILLIS) {
+    unsigned long millisValue = (unsigned long) (seconds * 1000 + 0.5);
+    unsigned long &target = isOn ? _pulseOnMillis : _pulseOffMillis;
+    if (millisValue != target) {
+      target = millisValue;
+      savePulseConf();
+    }
+  } else {
+    debug(F("Invalid pulse value rejected for"), topic);
+  }
+  // Always answer with the real values: confirms an accepted change and makes subscribers revert a rejected one
+  publishPulseConf();
+}
+
+// Retained for the same reason as the cron fields and channel timers
+void publishPulseConf() {
+  _domoticModule.getMqttClient()->publish((_domoticModule.getStationTopic("feedback/pulse/") + PULSE_TOPIC_ON).c_str(),
+                                          String(_pulseOnMillis / 1000.0, 1).c_str(), true);
+  _domoticModule.getMqttClient()->publish((_domoticModule.getStationTopic("feedback/pulse/") + PULSE_TOPIC_OFF).c_str(),
+                                          String(_pulseOffMillis / 1000.0, 1).c_str(), true);
+}
+
+// Conf format: "<on millis> <off millis>"
+void loadPulseConf() {
+  char* conf = _domoticModule.getConf(PULSE_CONF_FILE);
+  if (conf) {
+    debug(F("Pulse conf loaded"), conf);
+    char* end;
+    unsigned long on = strtoul(conf, &end, 10);
+    unsigned long off = strtoul(end, &end, 10);
+    if (on <= PULSE_MAX_MILLIS && off <= PULSE_MAX_MILLIS) {
+      _pulseOnMillis = on;
+      _pulseOffMillis = off;
+    }
+    delete[] conf;
+  } else {
+    debug(F("Pulse conf not found, using defaults"));
+  }
+  debug(F("Pulse on/off millis"), _pulseOnMillis, _pulseOffMillis);
+  if (_domoticModule.getMqttClient()->connected()) {
+    publishPulseConf();
+  }
+}
+
+bool savePulseConf() {
+  char toSave[24] = {'\0'};
+  snprintf(toSave, sizeof(toSave), "%lu %lu", _pulseOnMillis, _pulseOffMillis);
+  debug(F("Saving pulse conf"), toSave);
+  return _domoticModule.updateConf(PULSE_CONF_FILE, toSave);
 }
 
 // Publishes (retained) the channel timer in seconds, the same unit command/timer receives. Retained for the same reason
